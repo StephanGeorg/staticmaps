@@ -58,9 +58,10 @@ export default class Image {
 
   async draw(tiles) {
     this.tempBuffer = null;
+    let baseImage;
     if (!this.image) {
       // Generate baseimage
-      const baselayer = sharp({
+      baseImage = sharp({
         create: {
           width: this.width,
           height: this.height,
@@ -70,10 +71,9 @@ export default class Image {
           },
         },
       });
-      // Save baseImage as buffer
-      this.tempBuffer = await baselayer.png().toBuffer();
     } else {
       this.tempBuffer = this.image;
+      baseImage = sharp(this.tempBuffer);
     }
 
     // Prepare tiles for composing baselayer
@@ -94,8 +94,9 @@ export default class Image {
         return { input: data, ...position };
       });
 
-    this.tempBuffer = await sharp(this.tempBuffer)
+    this.tempBuffer = await baseImage
       .composite(preparedTilesForSharp)
+      .png()
       .toBuffer();
 
     this.image = this.tempBuffer;

@@ -20,6 +20,24 @@ import geoutils from './helper/geo';
 
 const RENDER_CHUNK_SIZE = 1000;
 
+function createSVGComposites(features, svgFunction, imageMetadata) {
+  // Chunk for performance
+  const chunks = chunk(features, RENDER_CHUNK_SIZE);
+
+  return chunks.map((c) => {
+    const svg = `
+      <svg
+        width="${imageMetadata.width}px"
+        height="${imageMetadata.height}px"
+        version="1.1"
+        xmlns="http://www.w3.org/2000/svg">
+        ${c.map((f) => svgFunction(f)).join('\n')}
+      </svg>
+    `;
+    return { input: Buffer.from(svg), top: 0, left: 0 };
+  });
+}
+
 class StaticMaps {
   constructor(options = {}) {
     this.options = options;
@@ -300,24 +318,9 @@ class StaticMaps {
   async drawSVG(features, svgFunction) {
     if (!features.length) return;
 
-    // Chunk for performance
-    const chunks = chunk(features, RENDER_CHUNK_SIZE);
-
     const baseImage = sharp(this.image.image);
     const imageMetadata = await baseImage.metadata();
-
-    const processedChunks = chunks.map((c) => {
-      const svg = `
-        <svg
-          width="${imageMetadata.width}px"
-          height="${imageMetadata.height}px"
-          version="1.1"
-          xmlns="http://www.w3.org/2000/svg">
-          ${c.map((f) => svgFunction(f)).join('\n')}
-        </svg>
-      `;
-      return { input: Buffer.from(svg), top: 0, left: 0 };
-    });
+    const processedChunks = createSVGComposites(features, svgFunction, imageMetadata);
 
     this.image.image = await baseImage
       .composite(processedChunks)
@@ -418,31 +421,32 @@ class StaticMaps {
   /**
    *  Draw markers to the basemap
    */
-  drawMarkers() {
-    const queue = [];
-    this.markers.forEach((marker) => {
-      queue.push(async () => {
-        const top = Math.round(marker.position[1]);
-        const left = Math.round(marker.position[0]);
+  async prepareMarkerComposites() {
+    const renderedMarkers = new WeakMap();
 
-        if (
-          top < 0
-          || left < 0
-          || top > this.height
-          || left > this.width
-        ) return;
+    return (await Promise.all(this.markers.map(async (marker) => {
+      const top = Math.round(marker.position[1]);
+      const left = Math.round(marker.position[0]);
 
-        const markerInstance = await sharp(marker.imgData);
+      if (
+        top < 0
+        || left < 0
+        || top > this.height
+        || left > this.width
+      ) return null;
 
-        if (marker.width === null || marker.height === null) {
-          const metadata = await markerInstance.metadata();
+      if (marker.width === null || marker.height === null) {
+        const metadata = await sharp(marker.imgData).metadata();
 
-          if (Number.isFinite(metadata.width) && Number.isFinite(metadata.height)) {
-            marker.setSize(metadata.width, metadata.height);
-          } else {
-            throw new Error(`Cannot detectimage size of marker ${marker.img}. Please define manually!`);
-          }
+        if (Number.isFinite(metadata.width) && Number.isFinite(metadata.height)) {
+          marker.setSize(metadata.width, metadata.height);
+        } else {
+          throw new Error(`Cannot detectimage size of marker ${marker.img}. Please define manually!`);
         }
+      }
+
+      const renderMarker = () => {
+        const markerInstance = sharp(marker.imgData);
 
         // Check if resize marker image is needed
         if (
@@ -461,26 +465,85 @@ class StaticMaps {
             resizeData.height = marker.drawHeight;
           }
 
-          await markerInstance
-            .resize(resizeData);
+          markerInstance.resize(resizeData);
         }
 
-        this.image.image = await sharp(this.image.image)
-          .composite([{
-            input: await markerInstance.toBuffer(),
-            top,
-            left,
-          }])
-          .toBuffer();
-      });
-    });
-    return asyncQueue(queue);
+        return markerInstance.toBuffer();
+      };
+
+      const canReuseRenderedMarker = Buffer.isBuffer(marker.imgData)
+        && marker.width !== null
+        && marker.height !== null;
+      const markerKey = `${marker.width}:${marker.height}:${marker.drawWidth}:${marker.drawHeight}:${marker.resizeMode}`;
+      let input;
+
+      if (canReuseRenderedMarker) {
+        let variants = renderedMarkers.get(marker.imgData);
+        if (!variants) {
+          variants = new Map();
+          renderedMarkers.set(marker.imgData, variants);
+        }
+
+        if (!variants.has(markerKey)) {
+          variants.set(markerKey, renderMarker());
+        }
+
+        input = await variants.get(markerKey);
+      } else {
+        input = await renderMarker();
+      }
+
+      return {
+        input,
+        top,
+        left,
+      };
+    }))).filter((composite) => composite !== null);
+  }
+
+  async drawMarkers() {
+    const composites = await this.prepareMarkerComposites();
+
+    if (!composites.length) return;
+
+    this.image.image = await sharp(this.image.image)
+      .composite(composites)
+      .toBuffer();
+  }
+
+  /**
+   *  Draw the common route + marker overlay in one Sharp composite
+   */
+  async drawLineAndMarkers() {
+    const baseImage = sharp(this.image.image);
+    const imageMetadata = await baseImage.metadata();
+    const routeComposites = createSVGComposites(
+      this.lines,
+      (c) => this.lineToSVG(c),
+      imageMetadata,
+    );
+    const markerComposites = await this.prepareMarkerComposites();
+
+    this.image.image = await baseImage
+      .composite([...routeComposites, ...markerComposites])
+      .toBuffer();
   }
 
   /**
    *  Draw all features to the basemap
    */
   async drawFeatures() {
+    if (
+      this.lines.length
+      && this.markers.length
+      && !this.multipolygons.length
+      && !this.text.length
+      && !this.circles.length
+    ) {
+      await this.drawLineAndMarkers();
+      return;
+    }
+
     await this.drawSVG(this.lines, (c) => this.lineToSVG(c));
     await this.drawSVG(this.multipolygons, (c) => this.multiPolygonToSVG(c));
     await this.drawMarkers();
